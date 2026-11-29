@@ -808,6 +808,14 @@ int32_t M2Init<M2Event>(uint8_t* base, uint32_t size, const M2Data& data, M2Arra
 void CM2Shared::ConvertTextureValuesToCombos() {
     uint32_t count = this->m_skinData->m_batches.m_count;
 
+    // 2026-11-29: _alloca 的长度直接来自 .skin 里的 batch 数，没有任何上限。
+    // 一份损坏/魔改的 skin 能在这里一次吃掉几 MB 栈，抛 0xC0000409（栈溢出）。
+    // 正常 3.3.5 模型远低于这个数目，超了按损坏处理，不做合并。
+    if (count > 4096) {
+        DebugLog("Model2: refusing to rebuild texture combos, %u batches: %s", count, this->m_fileName);
+        return;
+    }
+
     TextureComboList combos;
     combos.m_data = static_cast<uint16_t*>(_alloca(sizeof(uint16_t) * 2 * count));
     combos.m_count = 0;
@@ -1030,6 +1038,13 @@ void CM2Shared::SubstituteSpecializedShaders() {
         }
 
         uint32_t op = batch->m_shader & 7;
+
+        // 2026-11-29: m_materialIndex 也是文件里的值，越界时 material 指向
+        // 模型缓冲之外的堆，后面的 blendMode/flags 判断全在拿垃圾数据做分支。
+        if (batch->m_materialIndex >= this->m_data->m_materials.m_count) {
+            continue;
+        }
+
         M2Material* material = &this->m_data->m_materials[batch->m_materialIndex];
         materialIndex = batch->m_materialIndex;
 
@@ -1136,7 +1151,15 @@ int32_t CM2Shared::InitializeSkinProfile() {
     this->m_maxInstances = skinData->m_indices.m_count ? 0x10000 / skinData->m_indices.m_count : 1;
 
     for (uint32_t i = 0; i < skinData->m_skinSections.m_count; i++) {
-        uint32_t instances = skinData->m_boneCountMax / skinData->m_skinSections[i].m_boneCount;
+        // 2026-11-29: m_boneCount 是 .skin 文件里的值，为 0 时这里的除法会抛
+        // 0xC0000094（整数除零），客户端在加载模型阶段直接退出。跳过该 section。
+        uint32_t boneCount = skinData->m_skinSections[i].m_boneCount;
+
+        if (!boneCount) {
+            continue;
+        }
+
+        uint32_t instances = skinData->m_boneCountMax / boneCount;
 
         if (this->m_maxInstances > instances) {
             this->m_maxInstances = instances;
@@ -1188,15 +1211,44 @@ int32_t CM2Shared::InitializeSkinProfile() {
         uint32_t count = this->m_skinData->m_vertices.m_count;
         M2Vertex* vertices = new (__FILE__, __LINE__) M2Vertex[count];
 
+        // 2026-11-29: 下面整段用的都是 .skin 文件里的索引，原版一个都不校验。
+        // section 的 vertexStart + vertexCount 越过顶点数组时，vertices[j] = ...
+        // 会写穿 new[] 出来的堆块（0xC0000374 堆损坏）；m_boneInfluences 大于 4
+        // 时 k 循环还会写穿单个 M2Vertex。这里只做边界钳制：数据正常的模型走的
+        // 分支和原来完全一致，越界的那部分跳过，不再碰越界内存。
+        uint32_t skinVertexCount = this->m_skinData->m_vertices.m_count;
+        uint32_t skinBoneCount = this->m_skinData->m_bones.m_count;
+        uint32_t modelVertexCount = this->m_data->m_vertices.m_count;
+        uint32_t comboCount = this->m_data->m_boneCombos.m_count;
+
         for (uint32_t i = 0; i < this->m_skinData->m_skinSections.m_count; i++) {
             M2SkinSection* section = &this->m_skinData->m_skinSections[i];
-            uint32_t end = section->m_vertexStart + section->m_vertexCount;
+            uint32_t start = section->m_vertexStart;
+            uint32_t end = start + section->m_vertexCount;
 
-            for (uint32_t j = section->m_vertexStart; j < end; j++) {
-                vertices[j] = this->m_data->m_vertices[this->m_skinData->m_vertices[j]];
+            if (end > skinVertexCount) {
+                end = skinVertexCount;
+            }
 
-                for (uint32_t k = 0; k < section->m_boneInfluences; k++) {
-                    vertices[j].m_indices.b[k] = static_cast<uint8_t>(this->m_data->m_boneCombos[section->m_boneComboIndex + this->m_skinData->m_bones[j].b[k]]);
+            if (end > skinBoneCount) {
+                end = skinBoneCount;
+            }
+
+            uint32_t influences = section->m_boneInfluences > 4 ? 4 : section->m_boneInfluences;
+
+            for (uint32_t j = start; j < end; j++) {
+                uint32_t source = this->m_skinData->m_vertices[j];
+
+                if (source >= modelVertexCount) {
+                    memset(&vertices[j], 0, sizeof(M2Vertex));
+                    continue;
+                }
+
+                vertices[j] = this->m_data->m_vertices[source];
+
+                for (uint32_t k = 0; k < influences; k++) {
+                    uint32_t combo = section->m_boneComboIndex + this->m_skinData->m_bones[j].b[k];
+                    vertices[j].m_indices.b[k] = combo < comboCount ? static_cast<uint8_t>(this->m_data->m_boneCombos[combo]) : 0;
                 }
             }
         }
@@ -1234,17 +1286,30 @@ int32_t CM2Shared::InitializeSkinProfile() {
     }
 
     if (!(this->m_cache->m_flags & 8)) {
+        // 同一类缺陷：m_materialLayer 是文件里的 uint16，layer > i 时
+        // batches[i - layer] 会指到数组前面去，|= 0x40 直接写坏堆。
         for (uint32_t i = 0; i < this->m_skinData->m_batches.m_count; i++) {
             M2Batch* batches = this->m_skinData->m_batches.Data();
+            uint16_t layer = batches[i].m_materialLayer;
+
+            if (layer > i) {
+                batches[i].m_materialLayer = 0;
+                continue;
+            }
 
             if (batches[i].m_textureCount > 1) {
-                batches[i - batches[i].m_materialLayer].m_flags |= 0x40;
+                batches[i - layer].m_flags |= 0x40;
             }
         }
 
         for (uint32_t i = 0; i < this->m_skinData->m_batches.m_count; i++) {
             M2Batch* batches = this->m_skinData->m_batches.Data();
             uint16_t layer = batches[i].m_materialLayer;
+
+            if (layer > i) {
+                batches[i].m_materialLayer = 0;
+                continue;
+            }
 
             if (layer && (batches[i - layer].m_flags & 0x40)) {
                 batches[i].m_flags |= 0x40;
