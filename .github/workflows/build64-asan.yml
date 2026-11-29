@@ -37,15 +37,42 @@ jobs:
             Where-Object { $_.Length -gt 1MB } |
             Copy-Item -Destination $dst -Force
 
-          # ASan 运行库必须和 exe 放在一起
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -property installationPath
-          Write-Host "VS: $vsPath"
-          $asan = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter clang_rt.asan_dynamic-x86_64.dll -ErrorAction SilentlyContinue |
-                  Select-Object -First 1
-          if (-not $asan) { throw "clang_rt.asan_dynamic-x86_64.dll not found under $vsPath" }
-          Write-Host "ASan runtime: $($asan.FullName)"
-          Copy-Item $asan.FullName -Destination $dst -Force
+          # ASan 运行库必须和 exe 放在一起，而且必须是编译这个 exe 的同一套工具集。
+          # 之前按 "Get-ChildItem -Recurse | Select -First 1" 取，拿到的是机器上另一个
+          # MSVC 版本（14.44）的 dll，而编译用的是 14.52：运行库初始化时找不到自己
+          # 期望的导出 __asan_default_options，进程直接 CHECK failed 退出。
+          $cache = Get-Content build\CMakeCache.txt | Select-String '^CMAKE_CXX_COMPILER:'
+          if (-not $cache) { throw "CMAKE_CXX_COMPILER not found in build\CMakeCache.txt" }
+          $clPath = ($cache.Line -split '=', 2)[1]
+          $toolBin = Split-Path $clPath
+          $toolVer = Split-Path (Split-Path $toolBin) -Leaf
+          Write-Host "Compiler: $clPath"
+          Write-Host "Toolset : $toolVer"
+
+          $asan = Join-Path $toolBin 'clang_rt.asan_dynamic-x86_64.dll'
+          if (-not (Test-Path $asan)) { throw "same-toolset ASan runtime not found: $asan" }
+          Write-Host "ASan runtime: $asan"
+          Copy-Item $asan -Destination $dst -Force
+
+          # 某些版本还会带一个 thunk 运行库，一并带上（没有就跳过）
+          Get-ChildItem $toolBin -Filter 'clang_rt.asan_dynamic_runtime_thunk-x86_64.dll' -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $dst -Force
+
+          # 报告里的调用栈要靠 llvm-symbolizer 才能翻成 文件:行号
+          $sym = Get-ChildItem -Path "$toolBin\llvm-symbolizer.exe", "$env:ProgramFiles\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\llvm-symbolizer.exe" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if ($sym) { Write-Host "symbolizer: $($sym.FullName)"; Copy-Item $sym.FullName -Destination $dst -Force }
+          else { Write-Warning "llvm-symbolizer.exe not found; ASan report will need manual symbolization" }
+
+          # 校验：运行库必须导出 __asan_default_options，否则等于白编译
+          $dumpbin = Join-Path $toolBin 'dumpbin.exe'
+          if (Test-Path $dumpbin) {
+            $exports = & $dumpbin /nologo /exports $asan | Out-String
+            if ($exports -notmatch '__asan_default_options') {
+              throw "ASan runtime $asan does not export __asan_default_options"
+            }
+            Write-Host "export check: OK"
+          }
 
           Get-ChildItem $dst | Select-Object Name, Length
         shell: pwsh
