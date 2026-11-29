@@ -614,7 +614,13 @@ void TSList<T, TGetLink>::UnlinkAll() {
         if (delta > (2ull * 1024ull * 1024ull * 1024ull)) {
             break;
         }
+        T* const before = node;
         this->UnlinkNode(node);
+        // 2026-11-29: if Unlink() rejected corrupted pointers, Head() may stay
+        // on the same node forever -> the client freezes instead of crashing.
+        if (this->Head() == before) {
+            break;
+        }
     }
 }
 
@@ -1147,7 +1153,12 @@ void TSHashTable<T, TKey>::GrowListArray(uint32_t newarraysize) {
         T* node;
 
         while ((node = this->m_slotlistarray[i].Head()) != nullptr) {
+            T* const before = node;
             templist.LinkToTail(node);
+            // 2026-11-29: stop if the link was rejected and the head did not move.
+            if (this->m_slotlistarray[i].Head() == before) {
+                break;
+            }
         }
     }
 
@@ -1162,7 +1173,12 @@ void TSHashTable<T, TKey>::GrowListArray(uint32_t newarraysize) {
     T* node;
 
     while ((node = templist.Head()) != nullptr) {
+        T* const before = node;
         this->m_slotlistarray[node->m_hashval & this->m_slotmask].LinkToTail(node);
+        // 2026-11-29: same guard for the re-distribution loop.
+        if (templist.Head() == before) {
+            break;
+        }
     }
 }
 
@@ -1248,7 +1264,13 @@ void TSHashTable<T, TKey>::InternalClear(int32_t warn) {
             T* node;
 
             while ((node = this->m_slotlistarray[i].Head()) != nullptr) {
+                T* const before = node;
                 this->InternalDelete(node);
+                // 2026-11-29: a rejected Unlink() must not leave the head
+                // unchanged, otherwise this while-loop spins forever (freeze).
+                if (this->m_slotlistarray[i].Head() == before) {
+                    break;
+                }
             }
         }
     }
