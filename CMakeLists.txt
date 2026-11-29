@@ -68,6 +68,23 @@ if (WOWDECOMP_ENABLE_WBE_SUPPORT)
     add_compile_definitions(DISABLE_SIGNATURE_CHECKS=1)
 endif ()
 
+# 诊断专用：AddressSanitizer 构建（只用来定位内存被踩的源头，不要用于发布）。
+# 2026-11-29 加入：达拉然反复出现"哈希表/链表/Lua 表指针被踩成垃圾值"，
+# 现有补丁都只是拦异常（止血），需要 ASan 在第一次越界写/释放后使用时
+# 直接打出调用栈（文件:行号），才能找到真正写坏内存的代码。
+option(WOWDECOMP_ASAN "Build with AddressSanitizer for heap-corruption diagnosis" OFF)
+if (WOWDECOMP_ASAN)
+    if (NOT MSVC)
+        message(FATAL_ERROR "WOWDECOMP_ASAN currently supports MSVC only.")
+    endif ()
+    message(STATUS "WOWDECOMP_ASAN: building with /fsanitize=address (diagnostic build)")
+    # /fsanitize=address 与 /GL、/RTC 不兼容；/Oy- 保留帧指针，栈回溯更完整。
+    # 保持 Release 的 /O2（/Od 会让客户端慢到无法进游戏），只加 ASan 与符号。
+    add_compile_options(/fsanitize=address /Zi /Oy-)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /fsanitize=address /DEBUG /INCREMENTAL:NO /OPT:REF /OPT:ICF")
+    add_compile_definitions(_DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION)
+endif ()
+
 # Third-party code is linked, not decompiled, for now.
 if (EXISTS ${CMAKE_SOURCE_DIR}/ThirdParty/CMakeLists.txt)
     add_subdirectory(ThirdParty)

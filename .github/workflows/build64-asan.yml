@@ -1,0 +1,58 @@
+name: Build Wow x64 (ASan diagnostic)
+
+# 诊断专用工作流：产出带 AddressSanitizer 的 Wow64.exe。
+# 目的：抓到"谁写坏了哈希表/链表/Lua 表的指针"，报告写在客户端目录 asan_report.<pid>。
+# 不用于发布，正常运行请用 build64.yml。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -B build -A x64 -DWOWDECOMP_DISABLE_SIGNATURE_CHECKS=ON -DWOWDECOMP_ASAN=ON
+        shell: pwsh
+
+      - name: Build Wow (ASan)
+        run: cmake --build build --config Release --target Wow --parallel
+        shell: pwsh
+
+      - name: Collect binaries
+        run: |
+          $dst = Join-Path $env:RUNNER_TEMP "out"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter *.exe |
+            Where-Object { $_.Length -gt 1MB } |
+            Copy-Item -Destination $dst -Force
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter *.map |
+            Where-Object { $_.Length -gt 100KB } |
+            Copy-Item -Destination $dst -Force
+          Get-ChildItem -Path $env:GITHUB_WORKSPACE -Recurse -Filter *.pdb |
+            Where-Object { $_.Length -gt 1MB } |
+            Copy-Item -Destination $dst -Force
+
+          # ASan 运行库必须和 exe 放在一起
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          Write-Host "VS: $vsPath"
+          $asan = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter clang_rt.asan_dynamic-x86_64.dll -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if (-not $asan) { throw "clang_rt.asan_dynamic-x86_64.dll not found under $vsPath" }
+          Write-Host "ASan runtime: $($asan.FullName)"
+          Copy-Item $asan.FullName -Destination $dst -Force
+
+          Get-ChildItem $dst | Select-Object Name, Length
+        shell: pwsh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wow-x64-asan
+          path: ${{ runner.temp }}/out/*
+          retention-days: 7
