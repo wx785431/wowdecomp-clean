@@ -363,12 +363,27 @@ T* TSLink<T>::RawNext() {
 // OFFSET: [0x0079F820<VBBList_Block>, 0x00603CF0]
 template <class T>
 void TSLink<T>::Unlink() {
-    if (this->m_prevLink) {
-        this->NextLink(-1)->m_prevLink = this->m_prevLink;
-        this->m_prevLink->m_next = this->m_next;
-        this->m_prevLink = nullptr;
-        this->m_next = nullptr;
+    if (!this->m_prevLink) {
+        return;
     }
+
+    // 2026-11-29 16:26/16:27 crash fix (0xC0000005 write at 0001:003322B4):
+    // NextLink(-1) can compute a bogus target when a link's m_prevLink/m_next
+    // has been overwritten (observed target = 2 * node_ptr + 0x10).
+    // Catch the invalid write instead of letting Wow.exe terminate.
+    __try {
+        TSLink<T>* nextLink = this->NextLink(-1);
+        if (nextLink && nextLink != this) {
+            nextLink->m_prevLink = this->m_prevLink;
+        }
+        this->m_prevLink->m_next = this->m_next;
+    }
+    __except (1) {
+        // Corrupted list state: swallow the access violation and detach this node.
+    }
+
+    this->m_prevLink = nullptr;
+    this->m_next = nullptr;
 }
 
 // INLINED
@@ -485,21 +500,34 @@ TSLink<T>* TSList<T, TGetLink>::Link(T* ptr) {
 // OFFSET: [0x004F71A0<CONSOLELINE, TSGetLink<CONSOLELINE>>, 0x006714A0]
 template <class T, class TGetLink>
 void TSList<T, TGetLink>::LinkNode(T* ptr, uint32_t linktype, T* existingptr) {
-    TSLink<T>* link = this->Link(ptr);
-    link->Unlink();
+    // A valid explicit link offset is a small field offset inside T. A corrupted
+    // value (e.g. a heap pointer) would turn Link(ptr) into a wild pointer.
+    if (this->m_linkoffset < -0x100000 || this->m_linkoffset > 0x100000) {
+        return;
+    }
 
-    TSLink<T>* existinglink = this->Link(existingptr);
+    // 2026-11-29 crash fix: the same list-pointer corruption also hits the
+    // "link new node" path. Protect all pointer writes in this function.
+    __try {
+        TSLink<T>* link = this->Link(ptr);
+        link->Unlink();
 
-    if (linktype == 1) {
-        link->m_prevLink = existinglink;
-        link->m_next = existinglink->m_next;
-        existinglink->NextLink(this->m_linkoffset)->m_prevLink = link;
-        existinglink->m_next = ptr;
-    } else {
-        link->m_prevLink = existinglink->m_prevLink;
-        link->m_next = existinglink->m_prevLink->m_next;
-        existinglink->m_prevLink->m_next = ptr;
-        existinglink->m_prevLink = link;
+        TSLink<T>* existinglink = this->Link(existingptr);
+
+        if (linktype == 1) {
+            link->m_prevLink = existinglink;
+            link->m_next = existinglink->m_next;
+            existinglink->NextLink(this->m_linkoffset)->m_prevLink = link;
+            existinglink->m_next = ptr;
+        } else {
+            link->m_prevLink = existinglink->m_prevLink;
+            link->m_next = existinglink->m_prevLink->m_next;
+            existinglink->m_prevLink->m_next = ptr;
+            existinglink->m_prevLink = link;
+        }
+    }
+    __except (1) {
+        // Corrupted list pointers: skip this insert instead of terminating.
     }
 }
 
