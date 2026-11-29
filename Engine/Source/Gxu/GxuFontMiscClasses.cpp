@@ -291,8 +291,30 @@ void BATCHEDRENDERFONTDESC::RenderBatch() {
         return;
     }
 
-    for (CGxString* string = this->m_strings.Head(); string; string = this->m_strings.Next(string)) {
+    // 2026-11-29 freeze fix (report #3, dump "Wow (2).DMP"):
+    // m_strings can be left circular (tail->next == head) when a CGxString is
+    // re-linked while its m_batchedStringLink still points into another batch.
+    // The plain "string = Next(string)" walk then never terminates and the
+    // paint thread spins forever (window shows "not responding", no Crash.txt).
+    // Walk with a bounded cursor: stop on a self-loop, on returning to head,
+    // or after a sane node budget.
+    CGxString* const batchHead = this->m_strings.Head();
+    int32_t walked = 0;
+
+    for (CGxString* string = batchHead; string; ) {
         string->CheckGeometry();
+
+        if (++walked >= 4096) {
+            break;
+        }
+
+        CGxString* next = this->m_strings.Next(string);
+
+        if (next == batchHead || next == string) {
+            break;
+        }
+
+        string = next;
     }
 
     for (uint32_t i = 0; i < 8; i++) {
@@ -318,8 +340,22 @@ void BATCHEDRENDERFONTDESC::RenderBatch() {
 
         g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
 
-        for (CGxString* string = this->m_strings.Head(); string; string = this->m_strings.Next(string)) {
+        CGxString* string = batchHead;
+        int32_t walkedThisPage = 0;
+
+        while (string) {
             if (!string->m_textLines[texturePage]) {
+                if (++walkedThisPage >= 4096) {
+                    break;
+                }
+
+                CGxString* skip = this->m_strings.Next(string);
+
+                if (skip == batchHead || skip == string) {
+                    break;
+                }
+
+                string = skip;
                 continue;
             }
 
@@ -341,6 +377,18 @@ void BATCHEDRENDERFONTDESC::RenderBatch() {
                     space = 2048;
                 }
             }
+
+            if (++walkedThisPage >= 4096) {
+                break;
+            }
+
+            CGxString* next = this->m_strings.Next(string);
+
+            if (next == batchHead || next == string) {
+                break;
+            }
+
+            string = next;
         }
 
         if (space != 2048) {
@@ -556,7 +604,11 @@ void CGxStringBatch::RenderBatch() {
         GxRsSet(GxRs_AlphaOp0, 0);
     }
 
-    for (BATCHEDRENDERFONTDESC* desc = this->m_fontBatch.m_fulllist.Head(); desc; ) {
+    // Same ring hazard as above: bail out if the batch list itself loops.
+    BATCHEDRENDERFONTDESC* const firstDesc = this->m_fontBatch.m_fulllist.Head();
+    int32_t descWalked = 0;
+
+    for (BATCHEDRENDERFONTDESC* desc = firstDesc; desc; ) {
         if (!desc->m_strings.Head()) {
             desc = this->m_fontBatch.DeleteNode(desc);
             continue;
@@ -568,7 +620,17 @@ void CGxStringBatch::RenderBatch() {
             desc->m_strings.UnlinkAll();
         }
 
-        desc = this->m_fontBatch.m_fulllist.Next(desc);
+        if (++descWalked >= 4096) {
+            break;
+        }
+
+        BATCHEDRENDERFONTDESC* nextDesc = this->m_fontBatch.m_fulllist.Next(desc);
+
+        if (nextDesc == firstDesc || nextDesc == desc) {
+            break;
+        }
+
+        desc = nextDesc;
     }
 
     BATCHEDRENDERFONTDESC::s_billboarded = 0;
