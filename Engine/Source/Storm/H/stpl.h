@@ -1170,12 +1170,23 @@ void TSHashTable<T, TKey>::InternalClear(int32_t warn) {
     // （2026-11-14 达拉然截图：instruction ...E4AB52E4 / referenced 0x10）。
     // 同时把循环上限钳到已分配容量，防止 Count() 与 m_alloc 不一致时越界。
     const uint32_t slotCount = this->m_slotlistarray.Count();
+    TSExplicitList<T>* slots = this->m_slotlistarray.Ptr();
 
-    if (!this->m_slotlistarray.Ptr() || slotCount == 0) {
+    // 2026-11-29 crash fix: the slot-array pointer can be corrupted to a small
+    // non-null integer (e.g. 0x20) when the hash table object is half-destroyed
+    // or its memory is overwritten. The old `!Ptr()` test let such values pass
+    // and the loop then dereferenced [0x20 + 0x10] -> ACCESS_VIOLATION.
+    // Valid user-mode heap pointers are far above 64 KiB, so reject anything below.
+    if (!slots || reinterpret_cast<uintptr_t>(slots) < 0x10000 || slotCount == 0) {
         return;
     }
 
-    const uint32_t safeCount = slotCount < this->m_slotlistarray.m_alloc ? slotCount : this->m_slotlistarray.m_alloc;
+    uint32_t safeCount = slotCount < this->m_slotlistarray.m_alloc ? slotCount : this->m_slotlistarray.m_alloc;
+    // 2026-11-29: clamp to a sane upper bound in case m_alloc is also corrupted.
+    const uint32_t kMaxSlots = 1u << 24;
+    if (safeCount > kMaxSlots) {
+        safeCount = kMaxSlots;
+    }
 
     if (warn) {
         for (uint32_t i = 0; i < safeCount; i++) {
