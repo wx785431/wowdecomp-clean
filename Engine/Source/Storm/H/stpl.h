@@ -424,7 +424,13 @@ template <class T, class TGetLink>
 void TSList<T, TGetLink>::Clear() {
     T* node;
 
+    // 2026-11-29 crash fix: same wild-pointer guard as UnlinkAll().
+    const uintptr_t listAddr = reinterpret_cast<uintptr_t>(&this->m_terminator);
     while ((node = this->Head()) != nullptr) {
+        const uintptr_t nodeAddr = reinterpret_cast<uintptr_t>(node);
+        if (nodeAddr < 0x10000) { break; }
+        const uintptr_t delta = nodeAddr > listAddr ? nodeAddr - listAddr : listAddr - nodeAddr;
+        if (delta > (2ull * 1024ull * 1024ull * 1024ull)) { break; }
         this->DeleteNode(node);
     }
 }
@@ -562,7 +568,24 @@ template <class T, class TGetLink>
 void TSList<T, TGetLink>::UnlinkAll() {
     T* node;
 
+    // 2026-11-29 crash fix: terminator.m_next can be corrupted to a wild
+    // pointer (e.g. 0x4444175D6E0) when list memory is overwritten while
+    // inspecting a player/robot equipment model. Head() only checks the tag
+    // bit, so such a value passes as a node and UnlinkNode dereferences it.
+    // A real node lives in the same heap region as the terminator; reject
+    // anything farther than 2 GiB away, or below 64 KiB. Stop clearing on
+    // corruption instead of chasing a wild pointer.
+    const uintptr_t listAddr = reinterpret_cast<uintptr_t>(&this->m_terminator);
+
     while ((node = this->Head()) != nullptr) {
+        const uintptr_t nodeAddr = reinterpret_cast<uintptr_t>(node);
+        if (nodeAddr < 0x10000) {
+            break;
+        }
+        const uintptr_t delta = nodeAddr > listAddr ? nodeAddr - listAddr : listAddr - nodeAddr;
+        if (delta > (2ull * 1024ull * 1024ull * 1024ull)) {
+            break;
+        }
         this->UnlinkNode(node);
     }
 }
