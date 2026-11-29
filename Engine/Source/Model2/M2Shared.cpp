@@ -1143,7 +1143,9 @@ int32_t CM2Shared::InitializeSkinProfile() {
     this->m_maxInstances = skinData->m_indices.m_count ? 0x10000 / skinData->m_indices.m_count : 1;
 
     for (uint32_t i = 0; i < skinData->m_skinSections.m_count; i++) {
-        uint32_t instances = skinData->m_boneCountMax / skinData->m_skinSections[i].m_boneCount;
+        uint32_t sectionBoneCount = skinData->m_skinSections[i].m_boneCount;
+        // 2026-11-29 mem-opt: guard divide-by-zero from corrupt/empty skin sections.
+        uint32_t instances = sectionBoneCount ? (skinData->m_boneCountMax / sectionBoneCount) : 0;
 
         if (this->m_maxInstances > instances) {
             this->m_maxInstances = instances;
@@ -1320,6 +1322,52 @@ int32_t CM2Shared::FinishLoadingSkinProfile(uint32_t size) {
     if (!M2Init(base, size, *data, skinData->m_vertices) || !M2Init(base, size, *data, skinData->m_indices) || !M2Init(base, size, *data, skinData->m_bones) || !M2Init(base, size, *data, skinData->m_skinSections) || !M2Init(base, size, *data, skinData->m_batches)) {
         DebugLog("Corrupt skin profile data: %s", this->m_fileName);
         return 0;
+    }
+
+    // 2026-11-29 mem-opt: validate file-driven ranges before any model rendering.
+    // Viewing another player (esp. DK gear) builds a separate model preview that loads
+    // multiple M2 skins; one out-of-range section index then corrupts the heap (0xC0000374).
+    // Reject the whole profile instead of rendering with bad indices.
+    {
+        const uint32_t vertexCount = data->m_vertices.m_count;
+        const uint32_t boneComboCount = data->m_boneCombos.m_count;
+        const uint32_t materialCount = data->m_materials.m_count;
+        const uint32_t skinVertexCount = skinData->m_vertices.m_count;
+        const uint32_t indexCount = skinData->m_indices.m_count;
+        const uint32_t sectionCount = skinData->m_skinSections.m_count;
+        const uint32_t batchCount = skinData->m_batches.m_count;
+
+        bool valid = true;
+
+        for (uint32_t i = 0; i < sectionCount && valid; i++) {
+            const M2SkinSection& sec = skinData->m_skinSections[i];
+            if (sec.m_boneInfluences > 4 ||
+                sec.m_vertexStart > skinVertexCount || sec.m_vertexCount > skinVertexCount - sec.m_vertexStart ||
+                sec.m_indexStart > indexCount || sec.m_indexCount > indexCount - sec.m_indexStart ||
+                (boneComboCount && sec.m_boneComboIndex >= boneComboCount)) {
+                valid = false;
+            }
+        }
+
+        for (uint32_t i = 0; i < batchCount && valid; i++) {
+            const M2Batch& batch = skinData->m_batches[i];
+            if (batch.m_materialIndex >= materialCount ||
+                batch.m_materialLayer > i ||
+                batch.m_skinSectionIndex >= sectionCount) {
+                valid = false;
+            }
+        }
+
+        for (uint32_t i = 0; i < skinVertexCount && valid; i++) {
+            if (skinData->m_vertices[i] >= vertexCount) {
+                valid = false;
+            }
+        }
+
+        if (!valid) {
+            DebugLog("Rejected corrupt skin profile (indices out of range): %s", this->m_fileName);
+            return 0;
+        }
     }
 
     if (!this->InitializeSkinProfile()) {
