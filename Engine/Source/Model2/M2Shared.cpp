@@ -942,13 +942,15 @@ void CM2Shared::AssignBatchTextureComboIndices() {
             uint16_t comboIndex = 0;
             uint32_t j;
 
-            for (j = 0; j < combos.m_count - 1; j++) {
+            // 2026-11-29: 原来写的是 j < combos.m_count - 1。m_count 为 0 时这个
+            // 表达式下溢成 0xFFFFFFFF，循环会一路读出数组外，直到撞上不可读页。
+            for (j = 0; j + 1 < combos.m_count; j++) {
                 if (combos[j] == first && combos[j + 1] == second) {
                     break;
                 }
             }
 
-            if (j < combos.m_count - 1) {
+            if (j + 1 < combos.m_count) {
                 comboIndex = static_cast<uint16_t>(j);
             } else {
                 DebugLog("Failed to fix up texture combo!\n");
@@ -962,13 +964,13 @@ void CM2Shared::AssignBatchTextureComboIndices() {
             second = (value >> 8) ? (value >> 8) - 1 : 0xFFFF;
             transformIndex = 0;
 
-            for (j = 0; j < transforms.m_count - 1; j++) {
+            for (j = 0; j + 1 < transforms.m_count; j++) {
                 if (transforms[j] == first && transforms[j + 1] == second) {
                     break;
                 }
             }
 
-            if (j < transforms.m_count - 1) {
+            if (j + 1 < transforms.m_count) {
                 transformIndex = static_cast<uint16_t>(j);
             } else {
                 DebugLog("Failed to fix up texture combo!\n");
