@@ -83,7 +83,8 @@ uint32_t STORMAPI CM2Cache::ThreadProc(void* param) {
 // VERIFY: c0d77014 auto
 // OFFSET: 0x0081C060
 void M2SetGlobalOptFlags(uint32_t flags) {
-    s_cache.m_flags |= flags & 0xE000;
+    // 2026-11-29 mem-opt: replace old opt bits instead of OR-only, so lowering M2Faster actually takes effect.
+    s_cache.m_flags = (s_cache.m_flags & ~0xE000u) | (flags & 0xE000u);
 }
 
 // VERIFY: 01e775e8 manual
@@ -177,7 +178,7 @@ void CM2Cache::GarbageCollect(int32_t force) {
     while (this->m_freeList) {
         CM2Shared* shared = this->m_freeList;
 
-        if (!force && static_cast<int32_t>(now - shared->m_freeTime) < 10000) {
+        if (!force && static_cast<int32_t>(now - shared->m_freeTime) < 3000) {
             break;
         }
 
@@ -406,7 +407,7 @@ void CM2Cache::UpdateShared() {
     while (!this->m_sharedUpdateList.IsEnd(shared)) {
         CM2Shared* next = this->m_sharedUpdateList.RawNext(shared);
 
-        if (this->m_updateTime - shared->m_lastUsedTime < 10000) {
+        if (this->m_updateTime - shared->m_lastUsedTime < 3000) {
             break;
         }
 

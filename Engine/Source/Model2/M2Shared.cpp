@@ -808,6 +808,13 @@ int32_t M2Init<M2Event>(uint8_t* base, uint32_t size, const M2Data& data, M2Arra
 void CM2Shared::ConvertTextureValuesToCombos() {
     uint32_t count = this->m_skinData->m_batches.m_count;
 
+    // 2026-11-29 mem-opt: guard against corrupt M2 batch counts.
+    // _alloca() has no bounds check; a bogus count overflows the stack (0xC0000409).
+    // 32768 batches * 2 uint16_t * 2 lists = 256KB worst case, well within stack limits.
+    if (count > 32768) {
+        return;
+    }
+
     TextureComboList combos;
     combos.m_data = static_cast<uint16_t*>(_alloca(sizeof(uint16_t) * 2 * count));
     combos.m_count = 0;
@@ -1802,6 +1809,14 @@ CM2SequenceLoad::~CM2SequenceLoad() {
 int32_t CM2Shared::Load(SFileImpl* file, int32_t flags, CAaBox* boundingBox) {
     this->m_flags = (this->m_flags & ~4u) | (flags ? 4 : 0);
     this->m_fileSize = SFileGetFileSize(file, nullptr);
+
+    // 2026-11-29 mem-opt: reject invalid XML/model sizes before allocation.
+    // A corrupt or proxied file size would call FatalError->StormExitProcess(1)
+    // (the "Requested N bytes" crash), or overflow header-relative M2Array offsets.
+    if (this->m_fileSize < sizeof(M2Data) || this->m_fileSize > (64u * 1024u * 1024u)) {
+        return 0;
+    }
+
     this->m_data = static_cast<M2Data*>(SIMD::AllocA16(this->m_fileSize, __FILE__, __LINE__));
 
     if (!this->m_data) {
