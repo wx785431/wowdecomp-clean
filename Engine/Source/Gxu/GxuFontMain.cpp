@@ -1033,8 +1033,25 @@ int32_t GxuFontDestroyBatch(CGxStringBatch* batch) {
 // VERIFY: 86ae417d manual
 // OFFSET: 0x006BE3E0
 void GxuFontUpdate() {
-    for (CGxString* string = g_strings.Head(); string; string = g_strings.Next(string)) {
+    // 2026-11-29 freeze fix: g_strings can end up circular when a CGxString's
+    // link is corrupted. Live dump (17:03) showed 4 memory-usage strings
+    // ("8288 K / 8572 K" family) pointing at each other, and the main thread
+    // spun here forever (0xF9D47, "未响应", ~80% of one core, no Crash.txt).
+    // Bound the walk: returning to the head node, or exceeding any sane
+    // string count, ends the pass instead of hanging the whole client.
+    CGxString* const head = g_strings.Head();
+    int32_t guard = 0;
+
+    for (CGxString* string = head; string; string = g_strings.Next(string)) {
         string->Tick();
+
+        if (++guard > 1 && string == head) {
+            break;
+        }
+
+        if (guard >= 4096) {
+            break;
+        }
     }
 
     if (!g_fontStatsEnabled) {

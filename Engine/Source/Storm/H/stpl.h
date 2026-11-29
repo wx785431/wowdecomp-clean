@@ -500,6 +500,15 @@ TSLink<T>* TSList<T, TGetLink>::Link(T* ptr) {
 // OFFSET: [0x004F71A0<CONSOLELINE, TSGetLink<CONSOLELINE>>, 0x006714A0]
 template <class T, class TGetLink>
 void TSList<T, TGetLink>::LinkNode(T* ptr, uint32_t linktype, T* existingptr) {
+    // 2026-11-29 freeze fix: Link(nullptr) resolves to &m_terminator, and the
+    // Unlink() below would then splice the terminator out of its own list
+    // (prev->m_next = terminator.m_next), producing a ring: last->next = first.
+    // That is exactly the circular g_strings list that locked up GxuFontUpdate.
+    // A null node can never be linked, so refuse it outright.
+    if (!ptr) {
+        return;
+    }
+
     // A valid explicit link offset is a small field offset inside T. A corrupted
     // value (e.g. a heap pointer) would turn Link(ptr) into a wild pointer.
     if (this->m_linkoffset < -0x100000 || this->m_linkoffset > 0x100000) {
@@ -669,6 +678,12 @@ void TSList<T, TGetLink>::Combine(TSList<T, TGetLink>* list, uint32_t linktype, 
 // OFFSET: [0x004BFEE0<CLayoutFrame, TSGetExplicitLink<CLayoutFrame>>, 0x005B1EF0<CModelRecord, TSGetLink<CModelRecord>>, 0x00723300]
 template <class T, class TGetLink>
 void TSList<T, TGetLink>::UnlinkNode(T* ptr) {
+    // Same hazard as LinkNode(): Link(nullptr) is the terminator, and unlinking
+    // the terminator turns the list into a ring (last->next = first).
+    if (!ptr) {
+        return;
+    }
+
     this->Link(ptr)->Unlink();
 }
 
